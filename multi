@@ -1,0 +1,1096 @@
+"""
+====================================================================
+하악과두 CBCT 소견 멀티라벨분류 - DenseNet121 + K-Fold 교차검증
+====================================================================
+
+기능 요약
+1. prepare_multilabel_dataset.py가 만든 multilabel_dataset.csv를 그대로 로드
+   (PatientID, Side, ImagePath, Osteophyte/Erosion/Pseudocyst/FlatSclerosis 포함)
+2. RT 이미지는 전부 좌우반전해서 LT 방향으로 통일한 뒤 학습
+3. 밝기/대비/회전/이동 등 데이터 증강 적용
+4. 환자 단위 Stratified Group K-Fold 교차검증 (같은 환자가 train/test에 동시에 안 들어감)
+5. 라벨별 민감도/특이도/AUC/정확도 계산 -> 표(csv) + 그림(png) 저장
+6. 전체 통합 결과에 환자 단위 부트스트랩 95% 신뢰구간 추가 (n=1000회 복원추출)
+7. 학습 설정(에포크, 증강 배수, 데이터 개수) 기록
+8. 테스트 이미지 원본 옆에 4개 소견 Grad-CAM을 항상 같은 순서로 나란히 저장
+
+라벨 정의 (Normal은 별도 출력이 아니라, 아래 4개가 전부 음성이면 파생되는 값)
+    1. Osteophyte
+    2. Erosion
+    3. Pseudocyst
+    4. FlatSclerosis
+(원본 CBCT 판독의 "1 normal"은 나머지 4개와 절대 같이 쓰이지 않는 것을 확인했으므로,
+ "4개 전부 음성 = Normal"로 완전히 대체 가능. 그래서 출력 뉴런은 4개만 사용)
+
+필요 패키지
+    pip install torch torchvision pandas numpy scikit-learn matplotlib pillow
+
+실행
+    python multi111.py
+====================================================================
+"""
+
+import os
+import re
+import json
+import copy
+import random
+from datetime import datetime
+
+import cv2
+import numpy as np
+import pandas as pd
+from PIL import Image
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+from torchvision import models, transforms
+
+from sklearn.model_selection import StratifiedGroupKFold
+from sklearn.metrics import roc_auc_score, roc_curve, confusion_matrix
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+# ====================================================================
+# 1. 설정값 (여기만 바꾸면 됨)
+# ====================================================================
+CSV_PATH = r"C:\Users\roytt\Desktop\멀티라밸\multilabel_dataset.csv"
+IMAGE_DIR = r"C:\Users\roytt\Desktop\멀티라밸\cropped_condyles_예쁜거만모음\cropped_condyles_예쁜거만모음"
+OUTPUT_ROOT = r"C:\Users\roytt\Desktop\멀티라밸"
+RESULT_FOLDER_BASENAME = "DENSENET멀티라벨실행결과"
+
+# 학습 대상 라벨 (Normal은 아래 4개가 전부 0일 때 파생되는 값이라 출력에서 제외)
+LABEL_COLUMNS = ["Osteophyte", "Erosion", "Pseudocyst", "FlatSclerosis"]
+LABEL_KOR = {
+    "Osteophyte": "골극(Osteophyte)",
+    "Erosion": "미란(Erosion)",
+    "Pseudocyst": "가성낭종(Pseudocyst)",
+    "FlatSclerosis": "편평화·경화(FlatSclerosis)",
+}
+N_LABELS = len(LABEL_COLUMNS)
+
+# CLAHE(국소 대비 강화)를 적용해서 판독할 라벨 (경계가 애매한 Erosion만 적용)
+# -> 나머지 라벨은 원본 그대로 보고, Erosion만 CLAHE 처리된 이미지를 보는
+#    별도 경로(브랜치)를 모델에 둔다.
+CLAHE_LABELS = {"Erosion"}
+CLAHE_CLIP_LIMIT = 2.0
+CLAHE_TILE_GRID_SIZE = (8, 8)
+
+NORMAL_LABEL_COLUMNS = [c for c in LABEL_COLUMNS if c not in CLAHE_LABELS]
+CLAHE_LABEL_COLUMNS = [c for c in LABEL_COLUMNS if c in CLAHE_LABELS]
+
+# 학습 하이퍼파라미터
+N_SPLITS = 5              # K-Fold 개수
+EPOCHS = 50               # 최대 에포크
+BATCH_SIZE = 16
+LEARNING_RATE = 1e-4
+WEIGHT_DECAY = 1e-4
+PATIENCE = 10             # early stopping 인내 횟수
+DROPOUT = 0.5
+IMG_SIZE = 330
+
+# 데이터 증강 배수 (1이면 원본만, 3이면 원본 1 + 증강본 2 개념으로 에포크당 3배 샘플링)
+AUGMENT_FACTOR = 3
+
+# 증강 세부 강도
+BRIGHTNESS = 0.25         # 밝기 변화 폭
+CONTRAST = 0.25           # 대비 변화 폭
+ROTATION_DEGREE = 10      # 회전 각도
+TRANSLATE = 0.05          # 평행이동 비율
+SCALE_RANGE = (0.92, 1.08)  # 확대/축소 범위
+
+# DenseNet121 freeze 설정 (앞단 고정, 뒷단만 학습)
+# stem(conv0/norm0) + 앞쪽 2개 dense block(denseblock1~2, transition1~2)까지 고정
+FREEZE_LAYERS = [
+    "features.conv0", "features.norm0",
+    "features.denseblock1", "features.transition1",
+    "features.denseblock2", "features.transition2",
+]
+
+# Grad-CAM 저장 개수 제한 (fold당, 0이면 제한 없음)
+GRADCAM_MAX_PER_FOLD = 40
+
+# 부트스트랩 신뢰구간 설정 (전체 통합 결과에 대해서만 계산)
+N_BOOTSTRAP = 1000        # 부트스트랩 반복 횟수
+CI_LEVEL = 0.95           # 신뢰수준 (95%)
+CI_KEYS = ["민감도(Sensitivity)", "특이도(Specificity)", "정확도(Accuracy)", "AUC"]
+
+RANDOM_SEED = 42
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+# ImageNet 정규화 상수
+IMAGENET_MEAN = [0.485, 0.456, 0.406]
+IMAGENET_STD = [0.229, 0.224, 0.225]
+# ====================================================================
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def setup_korean_font():
+    """윈도우에서 그래프 한글이 깨지지 않게 폰트 설정"""
+    for font_name in ["Malgun Gothic", "AppleGothic", "NanumGothic"]:
+        try:
+            plt.rcParams["font.family"] = font_name
+            plt.rcParams["axes.unicode_minus"] = False
+            return
+        except Exception:
+            continue
+
+
+def get_unique_dir(root, basename):
+    """
+    RESNET멀티라벨실행결과(1), (2), (3) ... 식으로 겹치지 않는 폴더 경로 생성
+    """
+    counter = 1
+    while True:
+        candidate = os.path.join(root, f"{basename}({counter})")
+        if not os.path.exists(candidate):
+            os.makedirs(candidate)
+            return candidate
+        counter += 1
+
+
+# ====================================================================
+# 2. 데이터 로드
+#    prepare_multilabel_dataset.py가 만든 라벨 CSV(사진 경로 없음)를 읽고,
+#    실행할 때마다 IMAGE_DIR을 다시 스캔해서 사진과 매칭한다.
+#    -> 나중에 사진을 추가/교체해도 CSV를 다시 만들 필요 없이 바로 반영됨.
+#    파일명 규칙: 환자번호 뒤에 0이 하나 더 붙고, 그 뒤에 rt(오른쪽)/lt(왼쪽) 표기
+#    (예: 환자번호 9022891 3 -> 파일명 902289130_rt.png / 902289130_lt.png)
+# ====================================================================
+def build_image_index(image_dir):
+    """이미지 폴더를 스캔해서 (환자키, 좌우) -> 파일경로 사전을 만든다."""
+    index = {}
+    valid_ext = (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp")
+    for filename in os.listdir(image_dir):
+        lower = filename.lower()
+        if not lower.endswith(valid_ext):
+            continue
+        match_num = re.match(r"^(\d+)", lower)
+        if match_num is None:
+            continue
+        patient_key = match_num.group(1)
+        rest = lower[len(patient_key):]
+        if re.search(r"rt", rest):
+            side = "RIGHT"
+        elif re.search(r"lt", rest):
+            side = "LEFT"
+        else:
+            continue
+        index[(patient_key, side)] = os.path.join(image_dir, filename)
+    return index
+
+
+def find_image_path(image_index, patient_id, side):
+    """
+    CSV의 환자번호(예: 90228913)로 이미지 파일을 찾는다.
+    파일명에는 뒤에 0이 하나 더 붙어있으므로(902289130) 두 경우 모두 시도.
+    """
+    pid = str(patient_id).strip()
+    candidates = [pid + "0", pid, pid.lstrip("0"), (pid + "0").lstrip("0")]
+    for key in candidates:
+        if (key, side) in image_index:
+            return image_index[(key, side)]
+    return None
+
+
+def load_dataset_table(csv_path, image_dir):
+    df = pd.read_csv(csv_path, dtype={"PatientID": str})
+
+    required = ["PatientID", "Side"] + LABEL_COLUMNS
+    for col in required:
+        if col not in df.columns:
+            raise ValueError(f"CSV에 '{col}' 컬럼이 없습니다. 현재 컬럼: {list(df.columns)}")
+
+    image_index = build_image_index(image_dir)
+    print(f"[정보] 이미지 폴더 인식 파일 수: {len(image_index)}개")
+
+    df["ImagePath"] = df.apply(
+        lambda row: find_image_path(image_index, row["PatientID"], row["Side"]), axis=1
+    )
+
+    missing = df.loc[df["ImagePath"].isna(), ["PatientID", "Side"]]
+    if len(missing) > 0:
+        print(f"[주의] 이미지 파일을 찾을 수 없어 제외된 행 {len(missing)}개")
+        print(missing.to_string(index=False))
+
+    data = df.loc[df["ImagePath"].notna()].reset_index(drop=True)
+    for col in LABEL_COLUMNS:
+        data[col] = data[col].astype(int)
+
+    # 환자 단위 Stratified Group K-Fold용 조합 키 (예: 라벨 순서대로 "0101")
+    data["StratifyKey"] = data[LABEL_COLUMNS].astype(str).agg("".join, axis=1)
+
+    return data, missing
+
+
+def count_labels(df):
+    """Normal(파생) 포함해서 df 안의 라벨별 양성 개수를 센다"""
+    counts = {"Normal": int((df[LABEL_COLUMNS].sum(axis=1) == 0).sum())}
+    for col in LABEL_COLUMNS:
+        counts[col] = int((df[col] == 1).sum())
+    return counts
+
+
+def apply_clahe(pil_image):
+    """
+    국소 대비 강화(CLAHE)를 적용한다. 전체를 균일하게 대비 조정하는 대신
+    이미지를 작은 타일로 나눠 타일별로 대비를 강화해서, Erosion처럼
+    경계가 애매한 뼈 표면의 미세한 굴곡을 더 도드라지게 만든다.
+    """
+    gray = np.array(pil_image.convert("L"))
+    clahe = cv2.createCLAHE(clipLimit=CLAHE_CLIP_LIMIT, tileGridSize=CLAHE_TILE_GRID_SIZE)
+    enhanced = clahe.apply(gray)
+    enhanced_rgb = np.stack([enhanced] * 3, axis=-1)
+    return Image.fromarray(enhanced_rgb)
+
+
+# ====================================================================
+# 3. Dataset
+# ====================================================================
+class CondyleDataset(Dataset):
+    """
+    RT 이미지는 좌우반전해서 LT 방향으로 통일한 뒤,
+    (학습용이면) 밝기/대비/회전 등 증강을 적용한다.
+
+    이미지를 원본용/CLAHE용 두 버전으로 각각 만들어서 같이 반환한다.
+    -> Erosion 라벨만 CLAHE 버전을, 나머지 라벨은 원본 버전을 보고 판단하는
+       듀얼 브랜치 모델(DualBranchModel)에서 사용.
+    """
+
+    def __init__(self, df, is_train):
+        self.df = df.reset_index(drop=True)
+        self.is_train = is_train
+
+        if is_train:
+            self.transform = transforms.Compose([
+                transforms.Resize((IMG_SIZE, IMG_SIZE)),
+                transforms.ColorJitter(brightness=BRIGHTNESS, contrast=CONTRAST),
+                transforms.RandomAffine(
+                    degrees=ROTATION_DEGREE,
+                    translate=(TRANSLATE, TRANSLATE),
+                    scale=SCALE_RANGE,
+                ),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            ])
+        else:
+            self.transform = transforms.Compose([
+                transforms.Resize((IMG_SIZE, IMG_SIZE)),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
+            ])
+
+    def __len__(self):
+        return len(self.df)
+
+    def load_oriented_image(self, idx):
+        """RT면 좌우반전해서 LT 방향으로 맞춘 PIL 이미지 반환"""
+        row = self.df.iloc[idx]
+        image = Image.open(row["ImagePath"]).convert("RGB")
+        if row["Side"] == "RIGHT":
+            image = image.transpose(Image.FLIP_LEFT_RIGHT)
+        return image
+
+    def __getitem__(self, idx):
+        row = self.df.iloc[idx]
+        oriented = self.load_oriented_image(idx)
+
+        image_orig = self.transform(oriented)
+        image_clahe = self.transform(apply_clahe(oriented))
+
+        label = torch.tensor(row[LABEL_COLUMNS].values.astype(np.float32), dtype=torch.float32)
+        return image_orig, image_clahe, label
+
+
+class RepeatSampler(torch.utils.data.Sampler):
+    """
+    데이터 증강 배수만큼 에포크당 샘플을 반복해서 뽑아준다.
+    (매번 다른 증강이 적용되므로 실질적으로 증강 데이터가 늘어나는 효과)
+    """
+
+    def __init__(self, data_len, factor):
+        self.data_len = data_len
+        self.factor = factor
+
+    def __iter__(self):
+        indices = []
+        for _ in range(self.factor):
+            order = list(range(self.data_len))
+            random.shuffle(order)
+            indices.extend(order)
+        return iter(indices)
+
+    def __len__(self):
+        return self.data_len * self.factor
+
+
+# ====================================================================
+# 4. 모델
+#    백본(DenseNet121)은 원본/CLAHE 두 이미지에 공유해서 쓰되, 마지막
+#    분류기 head만 갈라서 Erosion은 CLAHE 브랜치, 나머지는 원본
+#    브랜치의 특징만 보고 판단하게 한다.
+# ====================================================================
+class DualBranchModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        backbone = models.densenet121(weights=models.DenseNet121_Weights.IMAGENET1K_V1)
+
+        for name, param in backbone.named_parameters():
+            for freeze_name in FREEZE_LAYERS:
+                if name.startswith(freeze_name):
+                    param.requires_grad = False
+
+        in_features = backbone.classifier.in_features
+        backbone.classifier = nn.Identity()
+        self.backbone = backbone
+
+        self.head_normal = nn.Sequential(
+            nn.Dropout(DROPOUT),
+            nn.Linear(in_features, len(NORMAL_LABEL_COLUMNS)),
+        )
+        self.head_clahe = nn.Sequential(
+            nn.Dropout(DROPOUT),
+            nn.Linear(in_features, len(CLAHE_LABEL_COLUMNS)),
+        )
+
+    def forward(self, x_orig, x_clahe):
+        feat_orig = self.backbone(x_orig)
+        feat_clahe = self.backbone(x_clahe)
+        out_normal = self.head_normal(feat_orig)
+        out_clahe = self.head_clahe(feat_clahe)
+
+        # LABEL_COLUMNS 순서(Osteophyte, Erosion, Pseudocyst, FlatSclerosis)로 재조립
+        outputs = []
+        ni, ci = 0, 0
+        for col in LABEL_COLUMNS:
+            if col in CLAHE_LABELS:
+                outputs.append(out_clahe[:, ci:ci + 1])
+                ci += 1
+            else:
+                outputs.append(out_normal[:, ni:ni + 1])
+                ni += 1
+        return torch.cat(outputs, dim=1)
+
+
+def build_model():
+    return DualBranchModel().to(DEVICE)
+
+
+# ====================================================================
+# 5. 학습 / 평가
+# ====================================================================
+def run_one_epoch(model, loader, criterion, optimizer=None):
+    is_train = optimizer is not None
+    model.train() if is_train else model.eval()
+
+    total_loss = 0.0
+    total_count = 0
+    all_probs = []
+    all_labels = []
+
+    for images_orig, images_clahe, labels in loader:
+        images_orig = images_orig.to(DEVICE)
+        images_clahe = images_clahe.to(DEVICE)
+        labels = labels.to(DEVICE)
+
+        if is_train:
+            optimizer.zero_grad()
+
+        with torch.set_grad_enabled(is_train):
+            logits = model(images_orig, images_clahe)  # (B, N_LABELS)
+            loss = criterion(logits, labels)
+
+            if is_train:
+                loss.backward()
+                optimizer.step()
+
+        total_loss += loss.item() * images_orig.size(0)
+        total_count += images_orig.size(0)
+        all_probs.append(torch.sigmoid(logits).detach().cpu().numpy())
+        all_labels.append(labels.detach().cpu().numpy())
+
+    all_probs = np.concatenate(all_probs, axis=0) if all_probs else np.zeros((0, N_LABELS))
+    all_labels = np.concatenate(all_labels, axis=0) if all_labels else np.zeros((0, N_LABELS))
+    return total_loss / max(total_count, 1), all_probs, all_labels
+
+
+def calculate_metrics(y_true, y_prob, threshold=0.5):
+    """민감도/특이도/정확도/AUC 등 계산 (라벨 1개 기준, 1차원 배열)"""
+    y_pred = (y_prob >= threshold).astype(int)
+
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
+
+    sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0
+    specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
+    npv = tn / (tn + fn) if (tn + fn) > 0 else 0.0
+    accuracy = (tp + tn) / len(y_true) if len(y_true) > 0 else 0.0
+    f1 = 2 * precision * sensitivity / (precision + sensitivity) if (precision + sensitivity) > 0 else 0.0
+    balanced_acc = (sensitivity + specificity) / 2
+
+    if len(np.unique(y_true)) == 2:
+        auc = roc_auc_score(y_true, y_prob)
+    else:
+        auc = float("nan")
+
+    return {
+        "TP": int(tp), "TN": int(tn), "FP": int(fp), "FN": int(fn),
+        "민감도(Sensitivity)": round(sensitivity, 4),
+        "특이도(Specificity)": round(specificity, 4),
+        "정밀도(PPV)": round(precision, 4),
+        "음성예측도(NPV)": round(npv, 4),
+        "정확도(Accuracy)": round(accuracy, 4),
+        "균형정확도(BalancedAcc)": round(balanced_acc, 4),
+        "F1점수": round(f1, 4),
+        "AUC": round(auc, 4) if not np.isnan(auc) else "계산불가",
+    }
+
+
+def calculate_metrics_multilabel(y_true, y_prob, fold_label, threshold=0.5):
+    """
+    y_true, y_prob: (N, N_LABELS) 배열
+    -> LABEL_COLUMNS 각각 + Normal(파생) + 평균(4개소견) 행을 담은 dict 리스트 반환
+    """
+    rows = []
+    for i, col in enumerate(LABEL_COLUMNS):
+        m = calculate_metrics(y_true[:, i], y_prob[:, i], threshold)
+        m["Fold"] = fold_label
+        m["Label"] = col
+        rows.append(m)
+
+    # Normal(파생): 4개 라벨이 전부 음성일 때 = Normal
+    true_normal = (y_true.sum(axis=1) == 0).astype(int)
+    # 파생 "정상 확률" = 4개 소견이 전부 없을 확률 (독립 가정 하 근사치)
+    normal_score = np.prod(1 - y_prob, axis=1)
+    m_normal = calculate_metrics(true_normal, normal_score, threshold=0.5)
+    m_normal["Fold"] = fold_label
+    m_normal["Label"] = "Normal(파생)"
+    rows.append(m_normal)
+
+    # 4개 소견 평균 (macro average, Normal 제외)
+    numeric_cols = ["민감도(Sensitivity)", "특이도(Specificity)", "정밀도(PPV)", "음성예측도(NPV)",
+                     "정확도(Accuracy)", "균형정확도(BalancedAcc)", "F1점수", "AUC"]
+    macro = {"Fold": fold_label, "Label": "평균(4개소견)",
+             "TP": sum(r["TP"] for r in rows[:N_LABELS]),
+             "TN": sum(r["TN"] for r in rows[:N_LABELS]),
+             "FP": sum(r["FP"] for r in rows[:N_LABELS]),
+             "FN": sum(r["FN"] for r in rows[:N_LABELS])}
+    for col in numeric_cols:
+        values = pd.to_numeric(pd.Series([r[col] for r in rows[:N_LABELS]]), errors="coerce")
+        macro[col] = round(values.mean(), 4)
+    rows.append(macro)
+
+    return rows
+
+
+def bootstrap_ci_multilabel(y_true, y_prob, patient_ids, n_boot=N_BOOTSTRAP, ci=CI_LEVEL, seed=RANDOM_SEED):
+    """
+    환자 단위 부트스트랩으로 95% 신뢰구간을 계산한다.
+    (같은 환자의 좌/우 데이터가 항상 같이 뽑히도록 PatientID 단위로 복원추출)
+
+    반환: {"Osteophyte": {"AUC": (하한, 상한), ...}, ..., "평균(4개소견)": {...}, "Normal(파생)": {...}}
+    """
+    rng = np.random.default_rng(seed)
+    patient_ids = np.asarray(patient_ids)
+    unique_patients = np.unique(patient_ids)
+    n_patients = len(unique_patients)
+    patient_to_indices = {p: np.where(patient_ids == p)[0] for p in unique_patients}
+
+    row_names = LABEL_COLUMNS + ["평균(4개소견)", "Normal(파생)"]
+    boot_values = {name: {key: [] for key in CI_KEYS} for name in row_names}
+
+    for _ in range(n_boot):
+        sampled_patients = rng.choice(unique_patients, size=n_patients, replace=True)
+        idx = np.concatenate([patient_to_indices[p] for p in sampled_patients])
+        yt = y_true[idx]
+        yp = y_prob[idx]
+
+        label_metrics = []
+        for i, col in enumerate(LABEL_COLUMNS):
+            if len(np.unique(yt[:, i])) < 2:
+                label_metrics.append(None)
+                continue
+            m = calculate_metrics(yt[:, i], yp[:, i])
+            label_metrics.append(m)
+            for key in CI_KEYS:
+                val = m[key]
+                if isinstance(val, (int, float)):
+                    boot_values[col][key].append(val)
+
+        if all(m is not None for m in label_metrics):
+            for key in CI_KEYS:
+                vals = [m[key] for m in label_metrics if isinstance(m[key], (int, float))]
+                if len(vals) == N_LABELS:
+                    boot_values["평균(4개소견)"][key].append(float(np.mean(vals)))
+
+        true_normal = (yt.sum(axis=1) == 0).astype(int)
+        normal_score = np.prod(1 - yp, axis=1)
+        if len(np.unique(true_normal)) == 2:
+            m_normal = calculate_metrics(true_normal, normal_score)
+            for key in CI_KEYS:
+                val = m_normal[key]
+                if isinstance(val, (int, float)):
+                    boot_values["Normal(파생)"][key].append(val)
+
+    alpha = (1 - ci) / 2
+    result = {}
+    for name in row_names:
+        result[name] = {}
+        for key in CI_KEYS:
+            vals = boot_values[name][key]
+            if len(vals) < 30:
+                result[name][key] = (float("nan"), float("nan"))
+            else:
+                lo = np.percentile(vals, 100 * alpha)
+                hi = np.percentile(vals, 100 * (1 - alpha))
+                result[name][key] = (round(float(lo), 4), round(float(hi), 4))
+    return result
+
+
+# ====================================================================
+# 6. Grad-CAM
+# ====================================================================
+class GradCAM:
+    """
+    DenseNet 백본의 마지막 conv 블록(features, denseblock4+norm5) 출력을 이용한 Grad-CAM.
+    라벨마다 알맞은 브랜치(원본 또는 CLAHE)로 단독 forward+backward를 수행해서
+    (듀얼 브랜치 모델이라 학습용 배치 forward를 그대로 쓰면 두 브랜치의
+    활성값이 서로 덮어써지므로, Grad-CAM 뽑을 때는 항상 한 번에 한 브랜치만 통과시킨다)
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self.model.eval()
+        self.activations = None
+        self.gradients = None
+
+        target_layer = self.model.backbone.features
+        target_layer.register_forward_hook(self.save_activation)
+
+    def save_activation(self, module, input, output):
+        """
+        forward_hook에서 activation을 저장하고, 그 출력 텐서에 직접 grad hook을 건다.
+        (register_full_backward_hook을 쓰면 DenseNet forward() 안의
+        F.relu(features, inplace=True)와 충돌해서 에러가 나기 때문에,
+        모듈 단위가 아니라 텐서 단위로 gradient를 받는다)
+        """
+        self.activations = output.detach()
+        if output.requires_grad:
+            output.register_hook(self.save_gradient)
+
+    def save_gradient(self, grad):
+        self.gradients = grad.detach()
+
+    def generate_for_label(self, image_orig_tensor, image_clahe_tensor, label_idx):
+        """
+        image_orig_tensor, image_clahe_tensor: (1, 3, H, W)
+        label_idx: CAM을 뽑을 라벨의 인덱스 (LABEL_COLUMNS 기준)
+        반환: (H, W) 범위 0~1 히트맵
+        """
+        col = LABEL_COLUMNS[label_idx]
+
+        self.model.zero_grad()
+        if col in CLAHE_LABELS:
+            feat = self.model.backbone(image_clahe_tensor)
+            out = self.model.head_clahe(feat).squeeze(0)
+            local_idx = CLAHE_LABEL_COLUMNS.index(col)
+        else:
+            feat = self.model.backbone(image_orig_tensor)
+            out = self.model.head_normal(feat).squeeze(0)
+            local_idx = NORMAL_LABEL_COLUMNS.index(col)
+
+        target = out[local_idx]
+        target.backward()
+
+        weights = self.gradients.mean(dim=(2, 3), keepdim=True)
+        cam = (weights * self.activations).sum(dim=1, keepdim=True)
+        cam = F.relu(cam)
+        cam = F.interpolate(cam, size=(IMG_SIZE, IMG_SIZE), mode="bilinear", align_corners=False)
+
+        cam = cam.squeeze().cpu().numpy()
+        if cam.max() - cam.min() > 1e-8:
+            cam = (cam - cam.min()) / (cam.max() - cam.min())
+        else:
+            cam = np.zeros_like(cam)
+
+        return cam
+
+
+def save_gradcam_images(model, test_df, save_dir, fold_num):
+    """
+    테스트 이미지마다 원본을 맨 왼쪽에 놓고, 그 오른쪽으로 4개 소견의
+    Grad-CAM을 항상 같은 순서(Osteophyte, Erosion, Pseudocyst, FlatSclerosis)로
+    나란히 저장한다. (패널 개수가 사진마다 바뀌지 않아 정렬해서 보기 편함)
+    """
+    os.makedirs(save_dir, exist_ok=True)
+
+    cam_generator = GradCAM(model)
+    eval_dataset = CondyleDataset(test_df, is_train=False)
+
+    panels = 1 + N_LABELS  # 원본 1 + 소견 4
+
+    count = 0
+    for idx in range(len(eval_dataset)):
+        if GRADCAM_MAX_PER_FOLD > 0 and count >= GRADCAM_MAX_PER_FOLD:
+            break
+
+        row = test_df.iloc[idx]
+
+        original_pil = eval_dataset.load_oriented_image(idx).resize((IMG_SIZE, IMG_SIZE))
+        original_np = np.array(original_pil)
+
+        image_orig, image_clahe, label_tensor = eval_dataset[idx]
+        image_orig = image_orig.unsqueeze(0).to(DEVICE)
+        image_clahe = image_clahe.unsqueeze(0).to(DEVICE)
+        true_labels = label_tensor.numpy()
+
+        with torch.no_grad():
+            probs_all = torch.sigmoid(model(image_orig, image_clahe)).squeeze(0).cpu().numpy()
+
+        fig, axes = plt.subplots(1, panels, figsize=(4.6 * panels, 4.8))
+
+        axes[0].imshow(original_np)
+        axes[0].set_title("원본", fontsize=11)
+        axes[0].axis("off")
+
+        for label_i in range(N_LABELS):
+            cam = cam_generator.generate_for_label(image_orig, image_clahe, label_i)
+            ax = axes[label_i + 1]
+            ax.imshow(original_np)
+            ax.imshow(cam, cmap="jet", alpha=0.45)
+            is_true = "O" if true_labels[label_i] >= 0.5 else "X"
+            pred_p = probs_all[label_i]
+            branch_tag = " [CLAHE]" if LABEL_COLUMNS[label_i] in CLAHE_LABELS else ""
+            ax.set_title(
+                f"{LABEL_KOR[LABEL_COLUMNS[label_i]]}{branch_tag}\n실제:{is_true} / 예측확률 {pred_p:.2f}",
+                fontsize=10,
+            )
+            ax.axis("off")
+
+        true_names = [LABEL_COLUMNS[i] for i in range(N_LABELS) if true_labels[i] >= 0.5] or ["Normal"]
+        pred_names = [LABEL_COLUMNS[i] for i in range(N_LABELS) if probs_all[i] >= 0.5] or ["Normal"]
+
+        fig.suptitle(
+            f"환자 {row['PatientID']} / {row['Side']} | 실제: {', '.join(true_names)} | "
+            f"예측: {', '.join(pred_names)}",
+            fontsize=11,
+        )
+        plt.tight_layout(rect=[0, 0, 1, 0.90])
+
+        tag = "_".join(true_names)
+        filename = f"fold{fold_num}_{row['PatientID']}_{row['Side']}_{tag}.png"
+        plt.savefig(os.path.join(save_dir, filename), dpi=110, bbox_inches="tight")
+        plt.close(fig)
+
+        count += 1
+
+    return count
+
+
+# ====================================================================
+# 7. 그래프 저장
+# ====================================================================
+def save_roc_curve(fold_results, save_path, title_suffix=""):
+    """fold_results: [(fold_num, y_true(1D), y_prob(1D)), ...]"""
+    plt.figure(figsize=(7, 6))
+
+    for fold_num, y_true, y_prob in fold_results:
+        if len(np.unique(y_true)) < 2:
+            continue
+        fpr, tpr, _ = roc_curve(y_true, y_prob)
+        auc = roc_auc_score(y_true, y_prob)
+        plt.plot(fpr, tpr, alpha=0.6, label=f"Fold {fold_num} (AUC={auc:.3f})")
+
+    all_true = np.concatenate([r[1] for r in fold_results])
+    all_prob = np.concatenate([r[2] for r in fold_results])
+    if len(np.unique(all_true)) == 2:
+        fpr, tpr, _ = roc_curve(all_true, all_prob)
+        auc = roc_auc_score(all_true, all_prob)
+        plt.plot(fpr, tpr, color="black", linewidth=2.5, label=f"전체 통합 (AUC={auc:.3f})")
+
+    plt.plot([0, 1], [0, 1], "k--", alpha=0.4)
+    plt.xlabel("1 - 특이도 (False Positive Rate)")
+    plt.ylabel("민감도 (True Positive Rate)")
+    plt.title(f"ROC 곡선 (K-Fold 교차검증){title_suffix}")
+    plt.legend(loc="lower right", fontsize=9)
+    plt.grid(alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=140)
+    plt.close()
+
+
+def save_multilabel_barplot(metrics_df, save_path):
+    """라벨별(Osteophyte/Erosion/Pseudocyst/FlatSclerosis + Normal파생) fold 평균 지표 막대그래프"""
+    targets = ["민감도(Sensitivity)", "특이도(Specificity)", "정확도(Accuracy)", "AUC"]
+    label_order = LABEL_COLUMNS + ["Normal(파생)"]
+
+    plot_df = metrics_df[metrics_df["Label"].isin(label_order) & (metrics_df["Fold"] != "전체통합")].copy()
+    for col in targets:
+        plot_df[col] = pd.to_numeric(plot_df[col], errors="coerce")
+
+    mean_by_label = plot_df.groupby("Label")[targets].mean().reindex(label_order)
+
+    x = np.arange(len(mean_by_label))
+    width = 0.2
+
+    plt.figure(figsize=(10, 5.5))
+    for i, col in enumerate(targets):
+        plt.bar(x + (i - 1.5) * width, mean_by_label[col], width, label=col)
+
+    plt.xticks(x, list(mean_by_label.index))
+    plt.ylim(0, 1.05)
+    plt.ylabel("값 (fold 평균)")
+    plt.title("라벨별 진단 성능 지표 (fold 평균)")
+    plt.legend(fontsize=9)
+    plt.grid(axis="y", alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=140)
+    plt.close()
+
+
+def save_confusion_matrix_plot(y_true, y_prob, save_path, title):
+    y_pred = (y_prob >= 0.5).astype(int)
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+
+    plt.figure(figsize=(5.5, 5))
+    plt.imshow(cm, cmap="Blues")
+    plt.colorbar()
+
+    labels = ["없음", "있음"]
+    plt.xticks([0, 1], labels)
+    plt.yticks([0, 1], labels)
+    plt.xlabel("예측")
+    plt.ylabel("실제 (CBCT 기준)")
+    plt.title(title)
+
+    for i in range(2):
+        for j in range(2):
+            color = "white" if cm[i, j] > cm.max() / 2 else "black"
+            plt.text(j, i, str(cm[i, j]), ha="center", va="center",
+                     fontsize=18, color=color)
+
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=140)
+    plt.close()
+
+
+# ====================================================================
+# 8. 메인
+# ====================================================================
+def main():
+    set_seed(RANDOM_SEED)
+    setup_korean_font()
+
+    start_time = datetime.now()
+
+    result_dir = get_unique_dir(OUTPUT_ROOT, RESULT_FOLDER_BASENAME)
+    gradcam_dir = os.path.join(result_dir, "GRADCAM")
+    os.makedirs(gradcam_dir, exist_ok=True)
+
+    print(f"[정보] 결과 저장 폴더: {result_dir}")
+    print(f"[정보] 연산 장치: {DEVICE}")
+    print(f"[정보] 학습 라벨: {LABEL_COLUMNS} (+ Normal은 4개 전부 음성일 때로 파생)")
+
+    data, missing = load_dataset_table(CSV_PATH, IMAGE_DIR)
+
+    if len(data) == 0:
+        print("[오류] 사용 가능한 데이터가 없습니다. CSV와 이미지 경로를 확인하세요.")
+        return
+
+    n_patients = data["PatientID"].nunique()
+    overall_counts = count_labels(data)
+    print(f"[정보] 전체 {len(data)}개 과두, 환자 {n_patients}명")
+    print(f"[정보] 라벨별 양성 개수: {overall_counts}")
+
+    if len(missing) > 0:
+        missing.to_csv(os.path.join(result_dir, "이미지_누락목록.csv"), index=False, encoding="utf-8-sig")
+
+    skf = StratifiedGroupKFold(n_splits=N_SPLITS, shuffle=True, random_state=RANDOM_SEED)
+
+    fold_metrics = []
+    fold_roc_data = []   # [(fold_num, test_labels(N,4), test_probs(N,4)), ...]
+    split_records = []
+    gradcam_counts = {}
+
+    for fold_num, (trainval_idx, test_idx) in enumerate(
+        skf.split(data, data["StratifyKey"], groups=data["PatientID"]), start=1
+    ):
+        print(f"\n{'='*60}\n[Fold {fold_num}/{N_SPLITS}] 시작\n{'='*60}")
+
+        trainval_df = data.iloc[trainval_idx].reset_index(drop=True)
+        test_df = data.iloc[test_idx].reset_index(drop=True)
+
+        inner_skf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=RANDOM_SEED)
+        inner_train_idx, inner_val_idx = next(
+            inner_skf.split(trainval_df, trainval_df["StratifyKey"], groups=trainval_df["PatientID"])
+        )
+        train_df = trainval_df.iloc[inner_train_idx].reset_index(drop=True)
+        val_df = trainval_df.iloc[inner_val_idx].reset_index(drop=True)
+
+        print(f"학습 {len(train_df)}개 / 검증 {len(val_df)}개 / 테스트 {len(test_df)}개")
+
+        train_dataset = CondyleDataset(train_df, is_train=True)
+        val_dataset = CondyleDataset(val_df, is_train=False)
+        test_dataset = CondyleDataset(test_df, is_train=False)
+
+        train_loader = DataLoader(
+            train_dataset, batch_size=BATCH_SIZE,
+            sampler=RepeatSampler(len(train_dataset), AUGMENT_FACTOR),
+        )
+        val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False)
+        test_loader = DataLoader(test_dataset, batch_size=BATCH_SIZE, shuffle=False)
+
+        model = build_model()
+
+        pos_weight_values = []
+        for col in LABEL_COLUMNS:
+            n_pos = max(int((train_df[col] == 1).sum()), 1)
+            n_neg = max(int((train_df[col] == 0).sum()), 1)
+            pos_weight_values.append(n_neg / n_pos)
+        pos_weight = torch.tensor(pos_weight_values, dtype=torch.float32).to(DEVICE)
+        criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
+
+        optimizer = torch.optim.Adam(
+            filter(lambda p: p.requires_grad, model.parameters()),
+            lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY,
+        )
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode="min", factor=0.5, patience=3
+        )
+
+        best_val_loss = float("inf")
+        best_state = None
+        patience_counter = 0
+        actual_epochs = 0
+
+        for epoch in range(1, EPOCHS + 1):
+            train_loss, _, _ = run_one_epoch(model, train_loader, criterion, optimizer)
+            val_loss, val_probs, val_labels = run_one_epoch(model, val_loader, criterion, None)
+
+            scheduler.step(val_loss)
+            actual_epochs = epoch
+
+            # 라벨 평균 AUC (모니터링용)
+            aucs = []
+            for i in range(N_LABELS):
+                if len(np.unique(val_labels[:, i])) == 2:
+                    aucs.append(roc_auc_score(val_labels[:, i], val_probs[:, i]))
+            val_auc = np.mean(aucs) if aucs else float("nan")
+
+            print(f"  Epoch {epoch:3d} | 학습손실 {train_loss:.4f} | "
+                  f"검증손실 {val_loss:.4f} | 검증평균AUC {val_auc:.3f}")
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_state = copy.deepcopy(model.state_dict())
+                patience_counter = 0
+            else:
+                patience_counter += 1
+                if patience_counter >= PATIENCE:
+                    print(f"  조기종료 (best 검증손실 {best_val_loss:.4f})")
+                    break
+
+        if best_state is not None:
+            model.load_state_dict(best_state)
+
+        _, test_probs, test_labels = run_one_epoch(model, test_loader, criterion, None)
+
+        fold_rows = calculate_metrics_multilabel(test_labels, test_probs, fold_label=fold_num)
+        fold_metrics.extend(fold_rows)
+        fold_roc_data.append((fold_num, test_labels, test_probs, test_df["PatientID"].values))
+
+        macro_row = next(r for r in fold_rows if r["Label"] == "평균(4개소견)")
+        print(f"[Fold {fold_num} 결과] 4개소견 평균 민감도 {macro_row['민감도(Sensitivity)']} / "
+              f"평균 특이도 {macro_row['특이도(Specificity)']} / 평균 AUC {macro_row['AUC']}")
+
+        split_records.append({
+            "Fold": fold_num,
+            "실행_에포크": actual_epochs,
+            "학습_전체": len(train_df), **{f"학습_{k}": v for k, v in count_labels(train_df).items()},
+            "학습_증강후": len(train_df) * AUGMENT_FACTOR,
+            "검증_전체": len(val_df), **{f"검증_{k}": v for k, v in count_labels(val_df).items()},
+            "테스트_전체": len(test_df), **{f"테스트_{k}": v for k, v in count_labels(test_df).items()},
+            "학습_환자수": train_df["PatientID"].nunique(),
+            "검증_환자수": val_df["PatientID"].nunique(),
+            "테스트_환자수": test_df["PatientID"].nunique(),
+        })
+
+        torch.save(model.state_dict(), os.path.join(result_dir, f"model_fold{fold_num}.pt"))
+
+        cam_count = save_gradcam_images(model, test_df, gradcam_dir, fold_num)
+        gradcam_counts[f"Fold {fold_num}"] = cam_count
+        print(f"  Grad-CAM {cam_count}장 저장 완료")
+
+    # ================================================================
+    # 결과 정리
+    # ================================================================
+    all_true = np.concatenate([r[1] for r in fold_roc_data], axis=0)
+    all_prob = np.concatenate([r[2] for r in fold_roc_data], axis=0)
+    all_patient_ids = np.concatenate([r[3] for r in fold_roc_data], axis=0)
+    overall_rows = calculate_metrics_multilabel(all_true, all_prob, fold_label="전체통합")
+
+    print(f"\n[정보] 부트스트랩 95% 신뢰구간 계산 중 (환자 단위 복원추출 {N_BOOTSTRAP}회)...")
+    ci_results = bootstrap_ci_multilabel(all_true, all_prob, all_patient_ids)
+
+    ci_col_name = {
+        "민감도(Sensitivity)": "민감도_95%CI",
+        "특이도(Specificity)": "특이도_95%CI",
+        "정확도(Accuracy)": "정확도_95%CI",
+        "AUC": "AUC_95%CI",
+    }
+
+    def format_ci(lo, hi):
+        if np.isnan(lo) or np.isnan(hi):
+            return ""
+        return f"{lo}~{hi}"
+
+    for row in overall_rows:
+        label = row["Label"]
+        if label in ci_results:
+            for key in CI_KEYS:
+                lo, hi = ci_results[label][key]
+                row[ci_col_name[key]] = format_ci(lo, hi)
+
+    metrics_df = pd.DataFrame(fold_metrics + overall_rows)
+    column_order = [
+        "Fold", "Label", "TP", "TN", "FP", "FN",
+        "민감도(Sensitivity)", "특이도(Specificity)", "정밀도(PPV)", "음성예측도(NPV)",
+        "정확도(Accuracy)", "균형정확도(BalancedAcc)", "F1점수", "AUC",
+        "민감도_95%CI", "특이도_95%CI", "정확도_95%CI", "AUC_95%CI",
+    ]
+    metrics_df = metrics_df[column_order]
+    metrics_df.to_csv(os.path.join(result_dir, "진단성능표.csv"), index=False, encoding="utf-8-sig")
+
+    split_df = pd.DataFrame(split_records)
+    split_df.to_csv(os.path.join(result_dir, "데이터분할표.csv"), index=False, encoding="utf-8-sig")
+
+    # 라벨별 ROC / 혼동행렬
+    for i, col in enumerate(LABEL_COLUMNS):
+        label_fold_results = [(fn, tl[:, i], tp[:, i]) for fn, tl, tp, _ in fold_roc_data]
+        save_roc_curve(
+            label_fold_results,
+            os.path.join(result_dir, f"ROC곡선_{col}.png"),
+            title_suffix=f" - {LABEL_KOR[col]}",
+        )
+        save_confusion_matrix_plot(
+            all_true[:, i], all_prob[:, i],
+            os.path.join(result_dir, f"혼동행렬_{col}.png"),
+            title=f"혼동행렬 (전체 fold 통합) - {LABEL_KOR[col]}",
+        )
+
+    # Normal(파생) ROC / 혼동행렬
+    true_normal_all = (all_true.sum(axis=1) == 0).astype(int)
+    normal_score_all = np.prod(1 - all_prob, axis=1)
+    normal_fold_results = [
+        (fn, (tl.sum(axis=1) == 0).astype(int), np.prod(1 - tp, axis=1))
+        for fn, tl, tp, _ in fold_roc_data
+    ]
+    save_roc_curve(
+        normal_fold_results,
+        os.path.join(result_dir, "ROC곡선_Normal_파생.png"),
+        title_suffix=" - Normal(파생)",
+    )
+    save_confusion_matrix_plot(
+        true_normal_all, normal_score_all,
+        os.path.join(result_dir, "혼동행렬_Normal_파생.png"),
+        title="혼동행렬 (전체 fold 통합) - Normal(파생)",
+    )
+
+    save_multilabel_barplot(metrics_df, os.path.join(result_dir, "성능지표_막대그래프.png"))
+
+    overall_macro = next(r for r in overall_rows if r["Label"] == "평균(4개소견)")
+    elapsed = (datetime.now() - start_time).total_seconds() / 60
+
+    config_record = {
+        "실행_시각": start_time.strftime("%Y-%m-%d %H:%M:%S"),
+        "소요_시간_분": round(elapsed, 1),
+        "연산_장치": str(DEVICE),
+        "===== 데이터 =====": "",
+        "CSV_경로": CSV_PATH,
+        "전체_과두_수": len(data),
+        "전체_환자_수": n_patients,
+        "라벨별_양성수": overall_counts,
+        "이미지_누락_수": len(missing),
+        "===== 전처리 =====": "",
+        "좌우_통일": "RT 이미지를 좌우반전하여 LT 방향으로 통일",
+        "입력_크기": f"{IMG_SIZE}x{IMG_SIZE}",
+        "===== 데이터 증강 =====": "",
+        "증강_배수": AUGMENT_FACTOR,
+        "밝기_변화폭": BRIGHTNESS,
+        "대비_변화폭": CONTRAST,
+        "회전_각도": f"±{ROTATION_DEGREE}도",
+        "평행이동_비율": TRANSLATE,
+        "확대축소_범위": str(SCALE_RANGE),
+        "===== 학습 설정 =====": "",
+        "모델": "DenseNet121 듀얼 브랜치 (원본 브랜치 + CLAHE 브랜치, 백본 공유)",
+        "학습_라벨_목록": LABEL_COLUMNS,
+        "CLAHE_적용_라벨": list(CLAHE_LABELS),
+        "고정_레이어": ", ".join(FREEZE_LAYERS),
+        "K_Fold_수": N_SPLITS,
+        "최대_에포크": EPOCHS,
+        "배치_크기": BATCH_SIZE,
+        "학습률": LEARNING_RATE,
+        "가중치감쇠": WEIGHT_DECAY,
+        "드롭아웃": DROPOUT,
+        "조기종료_인내": PATIENCE,
+        "랜덤_시드": RANDOM_SEED,
+        "===== 전체 통합 결과 (4개소견 평균) =====": "",
+    }
+    config_record.update({k: v for k, v in overall_macro.items() if k not in ("Fold", "Label")})
+    config_record["Grad-CAM_저장수"] = gradcam_counts
+
+    with open(os.path.join(result_dir, "실행설정_및_요약.json"), "w", encoding="utf-8") as f:
+        json.dump(config_record, f, ensure_ascii=False, indent=2)
+
+    lines = []
+    lines.append("=" * 62)
+    lines.append("  하악과두 CBCT 소견 멀티라벨분류 - DenseNet121 K-Fold 실행 요약")
+    lines.append("=" * 62)
+    lines.append("")
+    for key, value in config_record.items():
+        if key.startswith("====="):
+            lines.append("")
+            lines.append(key.replace("=====", "").strip())
+            lines.append("-" * 62)
+        elif isinstance(value, dict):
+            lines.append(f"{key}:")
+            for k2, v2 in value.items():
+                lines.append(f"    {k2}: {v2}")
+        elif isinstance(value, list):
+            lines.append(f"{key:<24}: {', '.join(value)}")
+        else:
+            lines.append(f"{key:<24}: {value}")
+    lines.append("")
+    lines.append("Fold/라벨별 상세 지표는 '진단성능표.csv',")
+    lines.append("데이터 분할 내역은 '데이터분할표.csv'를 참고하세요.")
+
+    with open(os.path.join(result_dir, "실행요약.txt"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+    print(f"\n{'='*60}")
+    print("전체 완료")
+    print(f"{'='*60}")
+    for col in LABEL_COLUMNS:
+        row = next(r for r in overall_rows if r["Label"] == col)
+        print(f"{LABEL_KOR[col]:<28} 민감도 {row['민감도(Sensitivity)']} / "
+              f"특이도 {row['특이도(Specificity)']} / AUC {row['AUC']} "
+              f"(95% CI {row.get('AUC_95%CI', '')})")
+    normal_row = next(r for r in overall_rows if r["Label"] == "Normal(파생)")
+    print(f"{'Normal(파생)':<28} 민감도 {normal_row['민감도(Sensitivity)']} / "
+          f"특이도 {normal_row['특이도(Specificity)']} / AUC {normal_row['AUC']}")
+    print(f"\n결과 폴더: {result_dir}")
+
+
+if __name__ == "__main__":
+    main()
